@@ -1,0 +1,25 @@
+{
+  "lunch_pause": "12:00 PM",
+  "lunch_resume": "01:00 PM",
+  "time_out": "06:00 PM",
+  "timeout_enabled": true,
+  "auto_schedule_enabled": true,
+  "startup_delay_seconds": 10,
+  "start_with_windows": false,
+  "minimize_to_tray": true,
+  "close_on_timeout": false,
+  "active_days": [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday"
+  ],
+  "hubstaff_app_path": "auto",
+  "hubstaff_cli_path": "auto",
+  "project_id": "941361",
+  "sound_alerts": true,
+  "always_on_top": true,
+  "window_x": 747,
+  "window_y": 431
+}

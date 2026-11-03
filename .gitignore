@@ -1,0 +1,25 @@
+# Rust build artifacts
+target/
+**/target/
+
+# .NET build artifacts
+[Bb]in/
+[Oo]bj/
+**/[Bb]in/
+**/[Oo]bj/
+.vs/
+*.user
+
+# Python cache & temporary logs
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+pythonw_err.log
+pythonw_out.log
+debug.log
+
+# Scratch outputs
+err*.txt
+out*.txt
+screen_*.png
