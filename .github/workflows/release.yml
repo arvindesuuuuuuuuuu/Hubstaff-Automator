@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Release Windows Binary
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            hubstaff_slint/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('hubstaff_slint/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress
+
+      - name: Build Rust Application
+        working-directory: hubstaff_slint
+        run: cargo build --release
+
+      - name: Prepare Binaries
+        shell: pwsh
+        run: |
+          Copy-Item "hubstaff_slint\target\release\hubstaff_automator.exe" -Destination "HubstaffAutomator.exe" -Force
+          New-Item -ItemType Directory -Force -Path "installer"
+
+      - name: Compile Inno Setup Installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: Generate Checksums
+        shell: pwsh
+        run: |
+          Get-FileHash HubstaffAutomator.exe -Algorithm SHA256 | Out-File -Encoding utf8 HubstaffAutomator.exe.sha256
+          Get-FileHash installer\HubstaffAutomator_Setup.exe -Algorithm SHA256 | Out-File -Encoding utf8 HubstaffAutomator_Setup.exe.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Hubstaff Automator ${{ github.ref_name }}
+          files: |
+            HubstaffAutomator.exe
+            installer/HubstaffAutomator_Setup.exe
+            HubstaffAutomator.exe.sha256
+            HubstaffAutomator_Setup.exe.sha256
+          generate_release_notes: true

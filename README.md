@@ -1,5 +1,8 @@
 # Hubstaff Automator (Rust + Slint Native Edition)
 
+[![Release](https://img.shields.io/github/v/release/arvindesuuuuuuuuuu/Hubstaff-Automator?logo=github&style=flat-square)](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/arvindesuuuuuuuuuu/Hubstaff-Automator/total?style=flat-square)](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases)
+
 A high-performance, native Windows desktop widget engineered in **Rust + Slint**:
 - **Hardware-Accelerated Fluidity**: GPU-rasterized rendering (DirectX / Vulkan via FemtoVG / WGPU) with zero mouse lag and silky 144Hz/60Hz dragging.
 - **Standalone Native Binary**: Single standalone `HubstaffAutomator.exe` (~12 MB). Zero Python runtime or interpreter required.
@@ -16,16 +19,24 @@ A high-performance, native Windows desktop widget engineered in **Rust + Slint**
 
 ---
 
+## 🚀 Downloads & Installation
+
+Get the latest release from the [**Releases Page**](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest):
+
+| Package | Description | Direct Download |
+| :--- | :--- | :--- |
+| **Windows Installer** | **Recommended.** Installs the application to Program Files, sets up Desktop / Start Menu shortcuts, and integrates auto-start on Windows boot. | [⬇️ Download `HubstaffAutomator_Setup.exe`](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest/download/HubstaffAutomator_Setup.exe) |
+| **Portable Binary** | Standalone single executable (~12 MB). Zero installation required — run directly from any folder or USB drive. | [⬇️ Download `HubstaffAutomator.exe`](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest/download/HubstaffAutomator.exe) |
+
+---
+
 ## Quick Start
 
 ### 1. Launch the Native Executable
-Double-click `HubstaffAutomator.exe` directly in `d:\random shit`!
-```cmd
-d:\random shit\HubstaffAutomator.exe
-```
+Download and run `HubstaffAutomator_Setup.exe` to install, or run `HubstaffAutomator.exe` directly.
 
-### 2. Desktop Shortcut
-Run in PowerShell to create a shortcut on your Desktop:
+### 2. Desktop Shortcut (Portable Version)
+If using the portable binary, you can run the included PowerShell script to create a shortcut on your Desktop:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1
 ```
@@ -68,12 +79,17 @@ The widget automatically persists your settings into `hubstaff_widget_config.jso
 ## Source Structure
 
 ```
-d:\random shit\
+Hubstaff-Automator/
+├── .github/workflows/
+│   └── release.yml             # Automated CI/CD release workflow
 ├── HubstaffAutomator.exe       # Standalone compiled release binary
+├── installer/
+│   └── HubstaffAutomator_Setup.exe # Windows setup installer
+├── installer.iss               # Inno Setup compilation script
 ├── create_desktop_shortcut.ps1 # Desktop shortcut installer
-├── hubstaff_slint\             # Full Rust source code
+├── hubstaff_slint/             # Full Rust source code
 │   ├── Cargo.toml
-│   └── src\
+│   └── src/
 │       ├── main.rs             # Slint UI markup, events & scheduler thread
 │       ├── config.rs           # JSON configuration manager
 │       ├── hubstaff.rs         # Hubstaff detection & CLI/deep-link automation
@@ -81,4 +97,3 @@ d:\random shit\
 │       └── tray.rs             # System Tray icon and menu
 └── README.md
 ```
-# Hubstaff-Automator

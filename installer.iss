@@ -12,9 +12,9 @@ AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
-OutputDir=d:\random shit\installer
+OutputDir=installer
 OutputBaseFilename=HubstaffAutomator_Setup
-SetupIconFile=d:\random shit\hubstaff_slint\app_icon.ico
+SetupIconFile=hubstaff_slint\app_icon.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -32,8 +32,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startupicon"; Description: "Launch Hubstaff Automator on Windows startup"; GroupDescription: "Windows Integration:"
 
 [Files]
-Source: "d:\random shit\HubstaffAutomator.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "d:\random shit\hubstaff_slint\app_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "HubstaffAutomator.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "hubstaff_slint\app_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
