@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (for example, v1.0.0 or v1.0.0-rc.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -18,8 +23,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve release tag
+        id: release
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:REF_TAG
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = $env:INPUT_TAG
+            if ($tag -cnotmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z') {
+              throw 'Release tag must use a version such as v1.0.0 or v1.0.0-rc.1.'
+            }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -30,16 +54,28 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             hubstaff_slint/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('hubstaff_slint/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('hubstaff_slint/Cargo.lock', 'hubstaff_slint/.cargo/config.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress
 
+      - name: Check Rust formatting
+        working-directory: hubstaff_slint
+        run: cargo fmt --all -- --check
+
+      - name: Check Rust application
+        working-directory: hubstaff_slint
+        run: cargo check --locked --all-targets
+
+      - name: Test Rust application
+        working-directory: hubstaff_slint
+        run: cargo test --locked --all-targets
+
       - name: Build Rust Application
         working-directory: hubstaff_slint
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Prepare Binaries
         shell: pwsh
@@ -55,13 +91,18 @@ jobs:
       - name: Generate Checksums
         shell: pwsh
         run: |
-          Get-FileHash HubstaffAutomator.exe -Algorithm SHA256 | Out-File -Encoding utf8 HubstaffAutomator.exe.sha256
-          Get-FileHash installer\HubstaffAutomator_Setup.exe -Algorithm SHA256 | Out-File -Encoding utf8 HubstaffAutomator_Setup.exe.sha256
+          foreach ($path in @('HubstaffAutomator.exe', 'installer\HubstaffAutomator_Setup.exe')) {
+            $filename = Split-Path $path -Leaf
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $filename" | Set-Content -Encoding ascii "$filename.sha256"
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: Hubstaff Automator ${{ github.ref_name }}
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Hubstaff Automator ${{ steps.release.outputs.tag }}
           files: |
             HubstaffAutomator.exe
             installer/HubstaffAutomator_Setup.exe

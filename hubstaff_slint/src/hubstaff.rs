@@ -1,14 +1,18 @@
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+use crate::command::{
+    COMMAND_TIMEOUT, parse_single_project, parse_tracking_status, run_command, validate_project_id,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -19,6 +23,7 @@ pub enum InstallationStatus {
     NotFound,
 }
 
+#[derive(Clone)]
 pub struct HubstaffController {
     custom_app_path: String,
     custom_cli_path: String,
@@ -43,9 +48,15 @@ impl HubstaffController {
         let protocol = self.is_protocol_registered();
 
         if is_running {
-            (InstallationStatus::Running, "• Installed & Running".to_string())
+            (
+                InstallationStatus::Running,
+                "• Installed & Running".to_string(),
+            )
         } else if app_path.is_some() || protocol {
-            (InstallationStatus::Detected, "• Detected & Ready".to_string())
+            (
+                InstallationStatus::Detected,
+                "• Detected & Ready".to_string(),
+            )
         } else {
             (InstallationStatus::NotFound, "• Not Detected".to_string())
         }
@@ -146,16 +157,24 @@ impl HubstaffController {
     }
 
     pub fn is_app_running(&self) -> bool {
+        self.running_app_process_ids()
+            .is_ok_and(|process_ids| !process_ids.is_empty())
+    }
+
+    fn running_app_process_ids(&self) -> Result<Vec<u32>, String> {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == INVALID_HANDLE_VALUE {
-                return false;
+                return Err(format!(
+                    "Could not inspect running Hubstaff processes: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
 
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
-            let mut found = false;
+            let mut process_ids = Vec::new();
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
                     let len = entry
@@ -167,8 +186,7 @@ impl HubstaffController {
                     if exe_name.eq_ignore_ascii_case("hubstaff.exe")
                         || exe_name.eq_ignore_ascii_case("hubstaffclient.exe")
                     {
-                        found = true;
-                        break;
+                        process_ids.push(entry.th32ProcessID);
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {
                         break;
@@ -177,231 +195,218 @@ impl HubstaffController {
             }
 
             CloseHandle(snapshot);
-            found
+            Ok(process_ids)
         }
     }
 
-    pub fn launch_app(&self) -> bool {
+    pub fn launch_app(&self) -> Result<(), String> {
         if self.is_app_running() {
-            return true;
+            return Ok(());
         }
 
         if let Some(app_path) = self.get_app_path() {
             let mut cmd = Command::new(app_path);
             cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = cmd.spawn();
-            std::thread::sleep(std::time::Duration::from_millis(2000));
-            return true;
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.spawn()
+                .map_err(|error| format!("Could not launch Hubstaff: {error}"))?;
+            return Ok(());
         }
-        false
+        Err("Hubstaff was not found. Click Browse to select its executable.".to_string())
     }
 
-    pub fn get_tracking_status(&self) -> (bool, Option<String>, Option<String>) {
-        if let Some(cli) = self.get_cli_path() {
-            let mut cmd = Command::new(cli);
-            cmd.arg("status");
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
-                        let tracking = val.get("tracking").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let proj_id = val
-                            .get("active_project")
-                            .and_then(|p| p.get("id"))
-                            .map(|id| id.to_string());
-                        let proj_name = val
-                            .get("active_project")
-                            .and_then(|p| p.get("name"))
-                            .and_then(|n| n.as_str())
-                            .map(|n| n.to_string());
-                        return (tracking, proj_name, proj_id);
-                    }
-                }
-            }
-        }
-        (false, None, None)
+    pub fn get_tracking_status(&self) -> Result<(bool, Option<String>, Option<String>), String> {
+        let cli = self.get_cli_path().ok_or_else(|| {
+            "Hubstaff CLI was not found. Check the Hubstaff installation.".to_string()
+        })?;
+        let output = run_command(&cli, &["status"], COMMAND_TIMEOUT)
+            .map_err(|error| format!("Could not read Hubstaff tracking status: {error}"))?;
+        parse_tracking_status(&output.stdout)
     }
 
-    pub fn start_tracking(&self, project_id: &str) -> bool {
-        let mut target_pid = project_id.trim().to_string();
+    pub fn start_tracking(&self, project_id: &str) -> Result<(), String> {
+        let target_pid = if project_id.trim().is_empty() {
+            self.auto_detect_project().map(|(id, _)| id)
+        } else {
+            Some(validate_project_id(project_id)?.to_string())
+        };
+        let cli = self.get_cli_path();
 
-        // If target_pid is empty, try to resolve via CLI or local XML files
-        if target_pid.is_empty() {
-            if let Some((detected_id, _)) = self.auto_detect_project() {
-                target_pid = detected_id;
-            }
-        }
-
-        if let Some(cli) = self.get_cli_path() {
-            // 1. Try starting with specific project_id via HubstaffCLI
-            if !target_pid.is_empty() {
-                let mut cmd = Command::new(&cli);
-                cmd.args(["--autostart", "start_project", &target_pid]);
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                if let Ok(out) = cmd.output() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if s.contains("Started") || out.status.success() {
-                        return true;
-                    }
+        if let Some(target_pid) = target_pid {
+            let target_pid = validate_project_id(&target_pid)?;
+            let cli_error = if let Some(cli) = cli {
+                match run_command(
+                    &cli,
+                    &["--autostart", "start_project", target_pid],
+                    COMMAND_TIMEOUT,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(error) => Some(error),
                 }
-            }
+            } else {
+                None
+            };
 
-            // 2. Try resuming active project via HubstaffCLI
-            let mut cmd = Command::new(&cli);
-            cmd.args(["--autostart", "resume"]);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(out) = cmd.output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if s.contains("Started") || out.status.success() {
-                    return true;
+            // Keep the selected project on fallback; unrestricted resume could
+            // silently track a different project after start_project fails.
+            let url = format!("hubstaff://start-timer?projectId={target_pid}");
+            return open_protocol_url(&url).map_err(|error| match cli_error {
+                Some(cli_error) => {
+                    format!("Could not start Hubstaff project {target_pid}: {cli_error} {error}")
                 }
-            }
+                None => error,
+            });
         }
 
-        // 3. Fallback: Only call protocol if we have a valid project ID
-        // Calling hubstaff://start-timer without a projectId triggers the Hubstaff error dialog
-        if !target_pid.is_empty() {
-            let url = format!("hubstaff://start-timer?projectId={}", target_pid);
-            open_protocol_url(&url);
-            return true;
+        let resume_error = match cli {
+            Some(cli) => match run_command(&cli, &["--autostart", "resume"], COMMAND_TIMEOUT) {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            },
+            None => "Hubstaff CLI was not found.".to_string(),
+        };
+        let selection = "Select a project in Hubstaff before enabling automation.";
+        match self.launch_app() {
+            Ok(()) => Err(format!(
+                "Tracking was not started. {selection} {resume_error}"
+            )),
+            Err(error) => Err(format!(
+                "Tracking was not started. {selection} {resume_error} {error}"
+            )),
         }
-
-        // 4. If no project ID and no CLI, ensure the app is open so the user can select their project
-        self.launch_app()
     }
 
     pub fn auto_detect_project(&self) -> Option<(String, String)> {
-        // 1. Check CLI status for active project
+        if let Ok((_, name, Some(id))) = self.get_tracking_status() {
+            return Some((id, name.unwrap_or_else(|| "Project".to_string())));
+        }
+
+        let (recent, single_local) = self.local_project_candidates();
+        if recent.is_some() {
+            return recent;
+        }
+
         if let Some(cli) = self.get_cli_path() {
-            let mut cmd = Command::new(&cli);
-            cmd.arg("status");
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
-                        if let Some(p) = val.get("active_project") {
-                            if let (Some(id), Some(name)) = (p.get("id"), p.get("name").and_then(|n| n.as_str())) {
-                                return Some((id.to_string(), name.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Check CLI projects list
-            let mut cmd = Command::new(&cli);
-            cmd.arg("projects");
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
-                        if let Some(arr) = val.get("projects").and_then(|a| a.as_array()) {
-                            if let Some(first) = arr.first() {
-                                if let (Some(id), Some(name)) = (first.get("id"), first.get("name").and_then(|n| n.as_str())) {
-                                    return Some((id.to_string(), name.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Ok(project) = run_command(&cli, &["projects"], COMMAND_TIMEOUT)
+                .and_then(|output| parse_single_project(&output.stdout))
+            {
+                // An authoritative list containing multiple projects must not
+                // fall back to the first project in an older local cache.
+                return project;
             }
         }
+        single_local
+    }
 
-        // 3. Fallback: Parse local Hubstaff data files in AppData
-        let appdata = std::env::var_os("APPDATA")?;
+    fn local_project_candidates(&self) -> (Option<(String, String)>, Option<(String, String)>) {
+        let mut projects = Vec::new();
+        let mut recent = Vec::new();
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return (None, None);
+        };
         let base = PathBuf::from(appdata).join(r"Hubstaff\data\hubstaff.com");
-        if !base.exists() {
-            return None;
-        }
-
-        if let Ok(entries) = std::fs::read_dir(&base) {
+        if let Ok(entries) = std::fs::read_dir(base) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
-                    // Try ProjectMRU.xml first
-                    let mru_file = path.join("ProjectMRU.xml");
-                    if mru_file.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&mru_file) {
-                            if let Some(id) = extract_tag_content(&content, "item") {
-                                let id_clean = id.trim();
-                                if !id_clean.is_empty() && id_clean.chars().all(|c| c.is_ascii_digit()) {
-                                    let proj_name = self
-                                        .find_project_name(&path, id_clean)
-                                        .unwrap_or_else(|| "Project".to_string());
-                                    return Some((id_clean.to_string(), proj_name));
-                                }
-                            }
+                if !path.is_dir() {
+                    continue;
+                }
+                let local = std::fs::read_to_string(path.join("Project.xml"))
+                    .map(|xml| local_projects_from_xml(&xml))
+                    .unwrap_or_default();
+                let mru_file = path.join("ProjectMRU.xml");
+                if let Ok(content) = std::fs::read_to_string(&mru_file) {
+                    if let Some(id) = extract_tag_content(&content, "item") {
+                        if let Ok(id) = validate_project_id(&id) {
+                            let name = local
+                                .iter()
+                                .find(|(project_id, _)| project_id == id)
+                                .map(|(_, name)| name.clone())
+                                .unwrap_or_else(|| "Project".to_string());
+                            let modified = std::fs::metadata(&mru_file)
+                                .and_then(|metadata| metadata.modified())
+                                .ok();
+                            recent.push((modified, (id.to_string(), name)));
                         }
                     }
-
-                    // Try Project.xml directly
-                    let proj_file = path.join("Project.xml");
-                    if proj_file.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&proj_file) {
-                            if let Some(id) = extract_tag_content(&content, "id") {
-                                let name = extract_tag_content(&content, "name")
-                                    .unwrap_or_else(|| "Project".to_string());
-                                return Some((id.trim().to_string(), name.trim().to_string()));
-                            }
-                        }
+                }
+                for project in local {
+                    if !projects.iter().any(|(id, _)| id == &project.0) {
+                        projects.push(project);
                     }
                 }
             }
         }
-        None
+        let latest = recent.iter().map(|(modified, _)| *modified).max();
+        let mut latest_projects = recent
+            .into_iter()
+            .filter(|(modified, _)| Some(*modified) == latest)
+            .map(|(_, project)| project);
+        let most_recent = latest_projects
+            .next()
+            .filter(|project| latest_projects.all(|other| other.0 == project.0));
+        let single = if projects.len() == 1 {
+            projects.pop()
+        } else {
+            None
+        };
+        (most_recent, single)
     }
 
-    fn find_project_name(&self, profile_path: &std::path::Path, target_id: &str) -> Option<String> {
-        let proj_file = profile_path.join("Project.xml");
-        if let Ok(content) = std::fs::read_to_string(proj_file) {
-            if content.contains(&format!("<id>{}</id>", target_id)) {
-                return extract_tag_content(&content, "name").map(|s| s.trim().to_string());
+    pub fn pause_tracking(&self) -> Result<(), String> {
+        let cli_error = if let Some(cli) = self.get_cli_path() {
+            match run_command(&cli, &["stop"], COMMAND_TIMEOUT) {
+                Ok(_) => return Ok(()),
+                Err(error) => Some(error),
             }
-        }
-        None
+        } else {
+            None
+        };
+        open_protocol_url("hubstaff://stop-timer").map_err(|error| match cli_error {
+            Some(cli_error) => format!("Could not pause Hubstaff: {cli_error} {error}"),
+            None => error,
+        })
     }
 
-    pub fn pause_tracking(&self) -> bool {
-        if let Some(cli) = self.get_cli_path() {
-            let mut cmd = Command::new(cli);
-            cmd.arg("stop");
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Ok(out) = cmd.output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if s.contains("Stopped") || out.status.success() {
-                    return true;
-                }
-            }
-        }
-
-        let url = "hubstaff://stop-timer";
-        open_protocol_url(url);
-        true
-    }
-
-    pub fn resume_tracking(&self, project_id: &str) -> bool {
+    pub fn resume_tracking(&self, project_id: &str) -> Result<(), String> {
         self.start_tracking(project_id)
     }
 
-    pub fn stop_tracking(&self, close_app: bool) -> bool {
-        let res = self.pause_tracking();
-        if close_app && self.is_app_running() {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/IM", "HubstaffClient.exe", "/IM", "Hubstaff.exe", "/F"]);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = cmd.spawn();
+    pub fn stop_tracking(&self, close_app: bool) -> Result<(), String> {
+        self.pause_tracking()?;
+        if close_app {
+            // Target only running instances. taskkill with both image names
+            // fails whenever either executable name is absent.
+            for process_id in self.running_app_process_ids()? {
+                run_command(
+                    std::path::Path::new("taskkill"),
+                    &["/PID", &process_id.to_string(), "/F"],
+                    COMMAND_TIMEOUT,
+                )
+                .map_err(|error| {
+                    format!("Tracking stopped, but Hubstaff could not be closed: {error}")
+                })?;
+            }
         }
-        res
+        Ok(())
     }
 
     fn find_in_registry(&self, target_exe: &str) -> Option<PathBuf> {
         let roots = [
-            (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (HKEY_LOCAL_MACHINE, r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
         ];
 
         for (root, subkey) in roots {
@@ -428,7 +433,7 @@ impl HubstaffController {
     }
 }
 
-fn open_protocol_url(url: &str) {
+fn open_protocol_url(url: &str) -> Result<(), String> {
     let wide_url: Vec<u16> = std::ffi::OsStr::new(url)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -438,7 +443,7 @@ fn open_protocol_url(url: &str) {
         .chain(std::iter::once(0))
         .collect();
 
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             wide_op.as_ptr(),
@@ -446,8 +451,14 @@ fn open_protocol_url(url: &str) {
             std::ptr::null(),
             std::ptr::null(),
             windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        );
+        ) as isize
+    };
+    if result <= 32 {
+        return Err(format!(
+            "Windows could not open the Hubstaff link (error {result}). Check that Hubstaff and its URL handler are installed."
+        ));
     }
+    Ok(())
 }
 
 fn dirs_candidate(env_var: &str, relative: &str) -> Option<PathBuf> {
@@ -460,4 +471,25 @@ fn extract_tag_content(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
     Some(xml[start..end].to_string())
+}
+
+fn local_projects_from_xml(xml: &str) -> Vec<(String, String)> {
+    let mut projects = Vec::new();
+    let mut remaining = xml;
+    while let Some((_, after_open)) = remaining.split_once("<id>") {
+        let Some((id, after_id)) = after_open.split_once("</id>") else {
+            break;
+        };
+        let record = after_id
+            .split_once("<id>")
+            .map_or(after_id, |(record, _)| record);
+        if let Ok(id) = validate_project_id(id) {
+            let name = extract_tag_content(record, "name")
+                .map(|name| name.trim().to_string())
+                .unwrap_or_else(|| "Project".to_string());
+            projects.push((id.to_string(), name));
+        }
+        remaining = after_id;
+    }
+    projects
 }

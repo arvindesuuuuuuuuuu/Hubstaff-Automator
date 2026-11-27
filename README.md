@@ -5,17 +5,19 @@
 
 A high-performance, native Windows desktop widget engineered in **Rust + Slint**:
 - **Hardware-Accelerated Fluidity**: GPU-rasterized rendering (DirectX / Vulkan via FemtoVG / WGPU) with zero mouse lag and silky 144Hz/60Hz dragging.
-- **Standalone Native Binary**: Single standalone `HubstaffAutomator.exe` (~12 MB). Zero Python runtime or interpreter required.
+- **Standalone Native Binary**: Single standalone `HubstaffAutomator.exe`. Zero Python runtime or interpreter required.
 - **Auto-Detection of Hubstaff**: Live detection status badge (`● Detected & Ready` / `● Installed & Running` / `● Not Detected`) with automatic path scanning and custom browse selector.
-- **Auto Start / Time In on Boot**: Automatically initializes Hubstaff and begins tracking when Windows boots.
+- **Auto Start / Time In on Boot**: Starts in the background at Windows sign-in and applies your schedule after the configured startup delay. Automation respects active workdays, lunch breaks, and the time-out cutoff.
 - **12-Hour Automation Times**: Configure shift milestones in standard 12-hour format with AM/PM:
   - **Lunch Pause**: e.g. `12:00 PM`
   - **Lunch Resume**: e.g. `01:00 PM`
   - **Time Out (Stop)**: e.g. `06:00 PM` with dedicated **ON / OFF toggle checkbox**
 - **Time Out ON / OFF Toggle**: Click the checkbox on `Time Out (Stop):` to enable or disable automatic shift cutoff (for overtime or flexible hours). When disabled, the time fields are dimmed and auto-stop is skipped.
-- **Header Status Pill**: Live tracking status (`🟢 TRACKING`, `🟡 PAUSED`, `🔴 STOPPED`, `⚪ IDLE`) embedded right in the title bar.
+- **Header Status Pill**: Shows `TRACKING` or `IDLE` after a successful Hubstaff CLI status query, and `UNKNOWN` when status cannot be read.
 - **Minimize to Notification Tray**: Checkbox to hide window completely into Windows system tray on minimize (`—`).
 - **System Tray Controls**: Click tray icon to restore the widget, or use context menu to exit.
+- **Close to Tray**: Clicking **X**, pressing **Alt+F4**, or closing from the taskbar hides the widget in the Windows notification area. Scheduling continues in the background. Right-click its tray icon and choose **Exit** to quit completely.
+- **Reliable Scheduling**: Delayed checks and sleep/resume catch up to the latest scheduled event, with independent occurrences each day.
 
 ---
 
@@ -26,7 +28,7 @@ Get the latest release from the [**Releases Page**](https://github.com/arvindesu
 | Package | Description | Direct Download |
 | :--- | :--- | :--- |
 | **Windows Installer** | **Recommended.** Installs the application to Program Files, sets up Desktop / Start Menu shortcuts, and integrates auto-start on Windows boot. | [⬇️ Download `HubstaffAutomator_Setup.exe`](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest/download/HubstaffAutomator_Setup.exe) |
-| **Portable Binary** | Standalone single executable (~12 MB). Zero installation required — run directly from any folder or USB drive. | [⬇️ Download `HubstaffAutomator.exe`](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest/download/HubstaffAutomator.exe) |
+| **Portable Binary** | Standalone single executable. Zero installation required — run directly from any folder or USB drive. | [⬇️ Download `HubstaffAutomator.exe`](https://github.com/arvindesuuuuuuuu/Hubstaff-Automator/releases/latest/download/HubstaffAutomator.exe) |
 
 ---
 
@@ -34,6 +36,10 @@ Get the latest release from the [**Releases Page**](https://github.com/arvindesu
 
 ### 1. Launch the Native Executable
 Download and run `HubstaffAutomator_Setup.exe` to install, or run `HubstaffAutomator.exe` directly.
+
+Closing the window leaves the automator running in the notification area at the bottom right of Windows. Click its icon (possibly under the hidden-icons arrow) or choose **Open Widget** to restore it. Opening the executable again also restores the existing widget. Only **Exit** in the tray menu fully quits it.
+
+Enable **Launch widget on Windows Startup** and click **Save Schedule** to start in the tray at sign-in. You can also launch it directly with `HubstaffAutomator.exe --background`.
 
 ### 2. Desktop Shortcut (Portable Version)
 If using the portable binary, you can run the included PowerShell script to create a shortcut on your Desktop:
@@ -45,7 +51,9 @@ powershell -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1
 
 ## Configuration (`hubstaff_widget_config.json`)
 
-The widget automatically persists your settings into `hubstaff_widget_config.json`:
+The widget saves settings to `%LOCALAPPDATA%\HubstaffAutomator\hubstaff_widget_config.json`. On first launch it migrates an existing configuration beside the executable, or from the launch directory, while retaining the original. Subsequent launches use the stable user settings location.
+
+Missing settings receive defaults. Invalid configuration files are preserved and automation stays disabled until the file is repaired and the app restarted. Invalid schedule times and failed saves are shown in the widget instead of being reported as successful.
 
 ```json
 {
@@ -57,6 +65,7 @@ The widget automatically persists your settings into `hubstaff_widget_config.jso
   "startup_delay_seconds": 10,
   "start_with_windows": true,
   "minimize_to_tray": true,
+  "close_on_timeout": false,
   "active_days": [
     "Monday",
     "Tuesday",
@@ -73,6 +82,20 @@ The widget automatically persists your settings into `hubstaff_widget_config.jso
   "window_y": null
 }
 ```
+
+Hubstaff's first scripted-control query can prompt for permission. Choose **Always allow** in Hubstaff to enable unattended CLI control. Queries have a five-second timeout, and a failure to read status is displayed as `UNKNOWN`.
+
+`sound_alerts` is retained for compatibility with the Python implementation; the native widget uses visual feedback.
+
+## Building and testing
+
+From `hubstaff_slint`, run `cargo test --lib --locked` for configuration, scheduler, and command-handling regression tests. These tests also run on Linux without the Windows UI dependencies.
+
+On Windows, run `cargo build --release --locked` to build the application. The MSVC build statically links the C runtime so a separate Visual C++ Redistributable is not required. Copy `target\release\hubstaff_automator.exe` to `HubstaffAutomator.exe` in the repository root before compiling `installer.iss` with Inno Setup.
+
+Linux cross-builds require the `x86_64-pc-windows-gnu` Rust target and MinGW compiler/binutils on `PATH`.
+
+Tagged pushes create releases automatically. Manual GitHub Actions releases require a version tag input such as `v1.0.1`; formatting, compilation, and tests run before packaging.
 
 ---
 
@@ -92,7 +115,10 @@ Hubstaff-Automator/
 │   └── src/
 │       ├── main.rs             # Slint UI markup, events & scheduler thread
 │       ├── config.rs           # JSON configuration manager
+│       ├── command.rs          # Bounded CLI execution and response parsing
 │       ├── hubstaff.rs         # Hubstaff detection & CLI/deep-link automation
+│       ├── scheduler.rs        # Schedule reconciliation and regression tests
+│       ├── lib.rs              # Shared logic and portable test entry point
 │       ├── startup.rs          # Windows Registry auto-run integration
 │       └── tray.rs             # System Tray icon and menu
 └── README.md

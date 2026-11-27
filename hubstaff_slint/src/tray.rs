@@ -1,6 +1,6 @@
 use tray_icon::{
-    menu::{Menu, MenuItem},
     Icon, TrayIcon, TrayIconBuilder,
+    menu::{Menu, MenuItem},
 };
 
 pub fn create_tray() -> Result<(TrayIcon, MenuItem, MenuItem), Box<dyn std::error::Error>> {
@@ -15,7 +15,7 @@ pub fn create_tray() -> Result<(TrayIcon, MenuItem, MenuItem), Box<dyn std::erro
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("Hubstaff Automator")
+        .with_tooltip("Hubstaff Automator — click to open")
         .with_icon(icon)
         .build()?;
 

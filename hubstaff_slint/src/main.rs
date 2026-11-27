@@ -1,99 +1,99 @@
 #![windows_subsystem = "windows"]
 
-mod config;
-mod hubstaff;
-mod startup;
 mod tray;
 
-use chrono::{Local, Timelike};
-use config::ConfigManager;
-use hubstaff::{HubstaffController, InstallationStatus};
+use chrono::Local;
+use hubstaff_automator::config::ConfigManager;
+use hubstaff_automator::hubstaff::{HubstaffController, InstallationStatus};
+use hubstaff_automator::scheduler::{ScheduleAction, Scheduler, validate_config};
+use hubstaff_automator::startup;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, SharedString};
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tray_icon::menu::MenuEvent;
-use tray_icon::TrayIconEvent;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, EnumWindows, FindWindowW, GetCursorPos, GetWindowLongW,
-    GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowTextW,
-    ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, MB_ICONERROR,
+    MB_OK, MessageBoxW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
 };
 
-unsafe extern "system" fn enum_thread_wnd_callback(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let ptr = lparam as *mut HWND;
-    unsafe {
-        *ptr = hwnd;
-    }
-    0
+fn wide(value: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
-unsafe extern "system" fn enum_process_wnd_callback(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        let my_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
-        if pid == my_pid {
-            let ptr = lparam as *mut HWND;
-            *ptr = hwnd;
-            0
-        } else {
-            1
+struct SingleInstance {
+    mutex: HANDLE,
+    show_event: HANDLE,
+}
+
+impl SingleInstance {
+    fn new() -> std::io::Result<(Self, bool)> {
+        // Create the event first so a second launch can request restoration during UI startup.
+        let event_name = wide("Local\\HubstaffAutomator_ShowWidget");
+        let show_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
+        if show_event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mutex_name = wide("Local\\HubstaffAutomator_SingleInstance_Mutex");
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if mutex.is_null() {
+            unsafe { CloseHandle(show_event) };
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        Ok((Self { mutex, show_event }, error == ERROR_ALREADY_EXISTS))
+    }
+
+    fn request_show(&self) -> std::io::Result<()> {
+        if unsafe { SetEvent(self.show_event) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn show_requested(&self) -> bool {
+        unsafe { WaitForSingleObject(self.show_event, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.mutex);
+            CloseHandle(self.show_event);
         }
     }
 }
 
-fn get_current_window_hwnd() -> Option<HWND> {
-    unsafe {
-        let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-        let mut target_hwnd: HWND = std::ptr::null_mut();
-        EnumThreadWindows(
-            tid,
-            Some(enum_thread_wnd_callback),
-            &mut target_hwnd as *mut _ as isize,
-        );
-        if !target_hwnd.is_null() {
-            return Some(target_hwnd);
-        }
-
-        // Fallback: search by process ID across windows on current desktop
-        EnumWindows(
-            Some(enum_process_wnd_callback),
-            &mut target_hwnd as *mut _ as isize,
-        );
-        if !target_hwnd.is_null() {
-            Some(target_hwnd)
-        } else {
-            None
-        }
+fn native_window(window: &MainWindow) -> Option<HWND> {
+    let handle = window.window().window_handle();
+    match handle.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+        _ => None,
     }
 }
 
-fn configure_native_window(hwnd: HWND, always_on_top: bool) {
-    if hwnd.is_null() {
+fn configure_native_window(window: &MainWindow, activate: bool) {
+    let Some(hwnd) = native_window(window) else {
         return;
-    }
+    };
     unsafe {
-        // Set window title so FindWindowW, Taskbar, and Task Manager identify it
-        let title_wide: Vec<u16> = std::ffi::OsStr::new("Hubstaff Automator")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        SetWindowTextW(hwnd, title_wide.as_ptr());
-
-        // Ensure WS_EX_APPWINDOW is set so it appears in taskbar and Alt-Tab
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(
-            hwnd,
-            GWL_EXSTYLE,
-            (ex_style | WS_EX_APPWINDOW as i32) & !(WS_EX_TOOLWINDOW as i32),
-        );
-
-        // Apply Topmost if pinned
-        let insert_after = if always_on_top {
+        let insert_after = if window.get_is_always_on_top() {
             HWND_TOPMOST
         } else {
             HWND_NOTOPMOST
@@ -105,19 +105,26 @@ fn configure_native_window(hwnd: HWND, always_on_top: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-
-        // Ensure it is shown and brought to front
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        log_step(&format!("Native window configured successfully: HWND={:?}", hwnd));
+        if activate {
+            SetForegroundWindow(hwnd);
+        }
     }
 }
 
 fn log_step(msg: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("d:\\random shit\\debug.log") {
+    let directory = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("HubstaffAutomator");
+    let _ = std::fs::create_dir_all(&directory);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("debug.log"))
+    {
         let _ = writeln!(f, "[{}] {}", Local::now().to_rfc3339(), msg);
     }
 }
@@ -127,7 +134,7 @@ slint::slint! {
         title: "Hubstaff Automator";
         no-frame: true;
         width: 350px;
-        height: 415px;
+        height: 435px;
         background: #11121A;
 
         in-out property <bool> is_tracking: false;
@@ -154,6 +161,8 @@ slint::slint! {
 
         in-out property <string> save_btn_text: "Save Schedule";
         in-out property <color> save_btn_bg: #06B6D4;
+        in-out property <string> feedback_text: "";
+        in-out property <bool> feedback_error: false;
 
         callback drag_started();
         callback drag_moved();
@@ -752,10 +761,13 @@ slint::slint! {
 
                             // Footnote
                             Text {
-                                text: "* Time In starts automatically on PC boot";
+                                text: root.feedback_text == "" ? "* Close hides to tray. Use tray Exit to quit." : root.feedback_text;
                                 font-size: 9px;
                                 font-italic: true;
-                                color: #64748B;
+                                color: root.feedback_error ? #EF4444 : #64748B;
+                                height: 28px;
+                                wrap: word-wrap;
+                                overflow: elide;
                             }
 
                             // Save Schedule Button
@@ -794,34 +806,68 @@ fn split_12h(raw: &str) -> (String, String) {
     }
 }
 
-fn parse_time_12h_to_hm(time_str: &str, ampm: &str) -> Option<(u32, u32)> {
-    let clean = time_str.replace("AM", "").replace("PM", "").trim().to_string();
-    let parts: Vec<&str> = clean.split(':').collect();
-    if parts.len() != 2 {
-        return None;
+fn feedback(window: &MainWindow, message: &str, error: bool) {
+    window.set_feedback_text(message.into());
+    window.set_feedback_error(error);
+    if error {
+        log_step(message);
     }
-    let mut h: u32 = parts[0].trim().parse().ok()?;
-    let m: u32 = parts[1].trim().parse().ok()?;
+}
 
-    if h < 1 || h > 12 || m > 59 {
-        return None;
+fn save_window_position(window: &MainWindow, config: &Arc<Mutex<ConfigManager>>) {
+    if !window.window().is_visible() {
+        return;
     }
+    let position = window.window().position();
+    let mut manager = config.lock().unwrap();
+    let mut next = manager.config.clone();
+    next.window_x = Some(position.x);
+    next.window_y = Some(position.y);
+    if let Err(error) = manager.commit(next) {
+        feedback(
+            window,
+            &format!("Could not save window position: {error}"),
+            true,
+        );
+    }
+}
 
-    let is_pm = if !ampm.is_empty() {
-        ampm.to_uppercase().contains("PM")
+fn hide_widget(window: &MainWindow, config: &Arc<Mutex<ConfigManager>>) {
+    save_window_position(window, config);
+    if let Err(error) = window.hide() {
+        feedback(window, &format!("Could not hide the widget: {error}"), true);
+    }
+}
+
+fn restore_widget(window: &MainWindow) {
+    if let Err(error) = window.show() {
+        feedback(window, &format!("Could not open the widget: {error}"), true);
+        return;
+    }
+    window.window().set_minimized(false);
+    configure_native_window(window, true);
+}
+
+fn installation_status(window: &MainWindow, status: InstallationStatus, label: &str) {
+    window.set_detect_status(label.into());
+    let found = status != InstallationStatus::NotFound;
+    window.set_detect_color(if found {
+        slint::Color::from_rgb_u8(16, 185, 129)
     } else {
-        time_str.to_uppercase().contains("PM")
-    };
+        slint::Color::from_rgb_u8(245, 158, 11)
+    });
+    window.set_detect_btn_text(if found { "Rescan" } else { "Browse..." }.into());
+}
 
-    if is_pm {
-        if h != 12 {
-            h += 12;
+fn wait_for(duration: Duration, shutdown: &AtomicBool) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < duration {
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
         }
-    } else if h == 12 {
-        h = 0;
+        thread::sleep(Duration::from_millis(100).min(duration.saturating_sub(started.elapsed())));
     }
-
-    Some((h, m))
+    !shutdown.load(Ordering::Relaxed)
 }
 
 fn main() {
@@ -831,6 +877,16 @@ fn main() {
     log_step("Entering main()");
     if let Err(e) = run_app() {
         log_step(&format!("FATAL ERROR: {:?}", e));
+        let message = wide(&format!("Hubstaff Automator could not start: {e}"));
+        let title = wide("Hubstaff Automator");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
     }
     log_step("Exiting main()");
 }
@@ -838,83 +894,33 @@ fn main() {
 fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     log_step("Starting run_app()");
 
-    let title_wide: Vec<u16> = std::ffi::OsStr::new("Hubstaff Automator")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let mutex_name: Vec<u16> = std::ffi::OsStr::new("HubstaffAutomator_SingleInstance_Mutex")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let _mutex = unsafe {
-        windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr())
-    };
-    if unsafe { windows_sys::Win32::Foundation::GetLastError() }
-        == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
-    {
-        log_step("Another instance is already running; checking for window.");
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title_wide.as_ptr());
-            if !hwnd.is_null() {
-                log_step("Found existing window; unhiding and bringing to foreground.");
-                ShowWindow(hwnd, SW_SHOW);
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-                return Ok(());
-            } else {
-                log_step("Existing window handle not found by title; exiting duplicate.");
-                return Ok(());
-            }
+    let background = std::env::args().any(|argument| argument == "--background");
+    let (instance, already_running) = SingleInstance::new()?;
+    if already_running {
+        if !background {
+            // Transfer activation permission from this user-launched process to the resident widget.
+            unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            instance.request_show()?;
         }
+        return Ok(());
     }
-    let config_mgr = Arc::new(Mutex::new(ConfigManager::new()));
-    let cfg = config_mgr.lock().unwrap().config.clone();
+    let instance = Rc::new(instance);
+    let mut manager = ConfigManager::new();
+    let mut load_error = manager.load_error.clone();
+    if let Err(error) = validate_config(&manager.config) {
+        manager.config.auto_schedule_enabled = false;
+        load_error = Some(format!("Check your saved schedule: {error}"));
+    }
+    let cfg = manager.config.clone();
+    let config_mgr = Arc::new(Mutex::new(manager));
+    let shutdown = Arc::new(AtomicBool::new(false));
 
     let controller = Arc::new(Mutex::new(HubstaffController::new(
         cfg.hubstaff_app_path.clone(),
         cfg.hubstaff_cli_path.clone(),
     )));
 
-    // Auto-detect project ID from Hubstaff local data if missing in config
-    if cfg.project_id.is_empty() {
-        let ctrl = controller.lock().unwrap();
-        if let Some((id, name)) = ctrl.auto_detect_project() {
-            log_step(&format!("Auto-detected Hubstaff project: {} ({})", name, id));
-            let mut mgr = config_mgr.lock().unwrap();
-            mgr.config.project_id = id;
-            mgr.save();
-        }
-    }
-
-    log_step("Before MainWindow::new()");
-    let window = match MainWindow::new() {
-        Ok(w) => {
-            log_step("MainWindow created successfully");
-            w
-        }
-        Err(e) => {
-            log_step(&format!("MainWindow::new() failed with: {:?}", e));
-            return Err(Box::new(e));
-        }
-    };
-    log_step("Calling window.window().show()");
-    let _ = window.window().show();
-    window.window().set_minimized(false);
-
-    let main_hwnd = get_current_window_hwnd();
-    if let Some(hwnd) = main_hwnd {
-        configure_native_window(hwnd, cfg.always_on_top);
-    } else {
-        log_step("get_current_window_hwnd() initial lookup returned None; will configure on event loop");
-    }
-
-    let top_en = cfg.always_on_top;
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(hwnd) = get_current_window_hwnd() {
-            configure_native_window(hwnd, top_en);
-        }
-    });
+    let window = MainWindow::new()?;
 
     // Initialize System Tray
     let (_tray_icon, show_item, exit_item) = tray::create_tray()?;
@@ -940,48 +946,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     window.set_launch_on_startup(startup::is_startup_enabled());
     window.set_is_always_on_top(cfg.always_on_top);
 
-    // Auto-detect project ID if not already saved in config
-    let initial_detected_project = {
-        let ctrl = controller.lock().unwrap();
-        ctrl.auto_detect_project()
-    };
-    if let Some((pid, _pname)) = initial_detected_project {
-        let mut mgr = config_mgr.lock().unwrap();
-        if mgr.config.project_id.is_empty() {
-            mgr.config.project_id = pid;
-            mgr.save();
-        }
-    }
-
-    let initial_tracking = {
-        let ctrl = controller.lock().unwrap();
-        ctrl.get_tracking_status().0
-    };
-    if initial_tracking {
-        window.set_is_tracking(true);
-        window.set_status_text(SharedString::from("TRACKING"));
-        window.set_status_bg(slint::Color::from_rgb_u8(5, 150, 105));
-    } else {
-        window.set_is_tracking(false);
-        window.set_status_text(SharedString::from("IDLE"));
-        window.set_status_bg(slint::Color::from_rgb_u8(37, 45, 61));
-    }
-
-    // Initial detection status
-    {
-        let ctrl = controller.lock().unwrap();
-        let (status, label) = ctrl.check_installation();
-        window.set_detect_status(SharedString::from(&label));
-        match status {
-            InstallationStatus::Running | InstallationStatus::Detected => {
-                window.set_detect_color(slint::Color::from_rgb_u8(16, 185, 129));
-                window.set_detect_btn_text(SharedString::from("Rescan"));
-            }
-            InstallationStatus::NotFound => {
-                window.set_detect_color(slint::Color::from_rgb_u8(245, 158, 11));
-                window.set_detect_btn_text(SharedString::from("Browse..."));
-            }
-        }
+    window.set_status_text("CHECKING".into());
+    if let Some(error) = load_error {
+        feedback(&window, &error, true);
     }
 
     // Smooth 1:1 Hardware Windows Mouse Drag Handler
@@ -1027,72 +994,48 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     let cfg_mgr_pin = config_mgr.clone();
     window.on_toggle_pin(move || {
         if let Some(w) = win_weak.upgrade() {
-            let cur = w.get_is_always_on_top();
-            let next = !cur;
-            w.set_is_always_on_top(next);
+            let next = !w.get_is_always_on_top();
             let mut mgr = cfg_mgr_pin.lock().unwrap();
-            mgr.config.always_on_top = next;
-            mgr.save();
-
-            if let Some(hwnd) = get_current_window_hwnd() {
-                unsafe {
-                    let insert_after = if next {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_NOTOPMOST
-                    };
-                    SetWindowPos(
-                        hwnd,
-                        insert_after,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
-                }
+            let mut updated = mgr.config.clone();
+            updated.always_on_top = next;
+            if let Err(error) = mgr.commit(updated) {
+                feedback(&w, &format!("Could not save pin preference: {error}"), true);
+                return;
             }
+            w.set_is_always_on_top(next);
+            configure_native_window(&w, false);
         }
     });
 
     // Minimize Handler
     let win_weak = window.as_weak();
+    let cfg_mgr_minimize = config_mgr.clone();
     window.on_minimize_window(move || {
         if let Some(w) = win_weak.upgrade() {
-            let to_tray = w.get_minimize_to_tray();
-            log_step(&format!("Minimize clicked: minimize_to_tray={}", to_tray));
-            if to_tray {
-                let _ = w.window().hide();
-                if let Some(hwnd) = get_current_window_hwnd() {
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                }
+            if w.get_minimize_to_tray() {
+                hide_widget(&w, &cfg_mgr_minimize);
             } else {
+                save_window_position(&w, &cfg_mgr_minimize);
                 w.window().set_minimized(true);
-                if let Some(hwnd) = get_current_window_hwnd() {
-                    unsafe {
-                        ShowWindow(hwnd, SW_MINIMIZE);
-                    }
-                }
             }
         }
     });
 
-    // Close Handler
+    // Both the custom X and native close requests keep automation running in the tray.
     let win_weak = window.as_weak();
     let cfg_mgr_close = config_mgr.clone();
     window.on_close_window(move || {
-        log_step("Close window requested");
         if let Some(w) = win_weak.upgrade() {
-            let pos = w.window().position();
-            let mut mgr = cfg_mgr_close.lock().unwrap();
-            mgr.config.window_x = Some(pos.x);
-            mgr.config.window_y = Some(pos.y);
-            mgr.save();
+            hide_widget(&w, &cfg_mgr_close);
         }
-        let _ = slint::quit_event_loop();
-        std::process::exit(0);
+    });
+    let win_weak = window.as_weak();
+    let cfg_mgr_native_close = config_mgr.clone();
+    window.window().on_close_requested(move || {
+        if let Some(w) = win_weak.upgrade() {
+            hide_widget(&w, &cfg_mgr_native_close);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
     });
 
     // Toggle AM/PM for each time field
@@ -1136,27 +1079,34 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     .pick_file()
                 {
                     let p_str = path.to_string_lossy().to_string();
-                    let mut ctrl = ctrl_detect.lock().unwrap();
-                    ctrl.set_paths(p_str.clone(), "auto".to_string());
                     let mut mgr = cfg_mgr_detect.lock().unwrap();
-                    mgr.config.hubstaff_app_path = p_str;
-                    mgr.save();
+                    let mut updated = mgr.config.clone();
+                    updated.hubstaff_app_path = p_str;
+                    let cli_path = updated.hubstaff_cli_path.clone();
+                    let app_path = updated.hubstaff_app_path.clone();
+                    if let Err(error) = mgr.commit(updated) {
+                        feedback(
+                            &w,
+                            &format!("Could not save Hubstaff location: {error}"),
+                            true,
+                        );
+                        return;
+                    }
+                    drop(mgr);
+                    ctrl_detect.lock().unwrap().set_paths(app_path, cli_path);
                 }
             }
 
-            let ctrl = ctrl_detect.lock().unwrap();
-            let (status, label) = ctrl.check_installation();
-            w.set_detect_status(SharedString::from(&label));
-            match status {
-                InstallationStatus::Running | InstallationStatus::Detected => {
-                    w.set_detect_color(slint::Color::from_rgb_u8(16, 185, 129));
-                    w.set_detect_btn_text(SharedString::from("Rescan"));
-                }
-                InstallationStatus::NotFound => {
-                    w.set_detect_color(slint::Color::from_rgb_u8(245, 158, 11));
-                    w.set_detect_btn_text(SharedString::from("Browse..."));
-                }
-            }
+            let ctrl = ctrl_detect.lock().unwrap().clone();
+            let win_weak = w.as_weak();
+            thread::spawn(move || {
+                let (status, label) = ctrl.check_installation();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = win_weak.upgrade() {
+                        installation_status(&w, status, &label);
+                    }
+                });
+            });
         }
     });
 
@@ -1166,7 +1116,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     window.on_save_schedule(move || {
         if let Some(w) = win_weak.upgrade() {
             let lp = format!("{} {}", w.get_lunch_pause_time(), w.get_lunch_pause_ampm());
-            let lr = format!("{} {}", w.get_lunch_resume_time(), w.get_lunch_resume_ampm());
+            let lr = format!(
+                "{} {}",
+                w.get_lunch_resume_time(),
+                w.get_lunch_resume_ampm()
+            );
             let to = format!("{} {}", w.get_timeout_time(), w.get_timeout_ampm());
 
             let to_en = w.get_timeout_enabled();
@@ -1174,198 +1128,213 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let min_tray = w.get_minimize_to_tray();
             let startup_en = w.get_launch_on_startup();
 
-            startup::set_startup_enabled(startup_en);
-
             let mut mgr = cfg_mgr_save.lock().unwrap();
-            mgr.config.lunch_pause = lp;
-            mgr.config.lunch_resume = lr;
-            mgr.config.time_out = to;
-            mgr.config.timeout_enabled = to_en;
-            mgr.config.auto_schedule_enabled = auto_en;
-            mgr.config.minimize_to_tray = min_tray;
-            mgr.config.start_with_windows = startup_en;
-            mgr.save();
+            let mut updated = mgr.config.clone();
+            updated.lunch_pause = lp;
+            updated.lunch_resume = lr;
+            updated.time_out = to;
+            updated.timeout_enabled = to_en;
+            updated.auto_schedule_enabled = auto_en;
+            updated.minimize_to_tray = min_tray;
+            updated.start_with_windows = startup_en;
+            if let Err(error) = validate_config(&updated) {
+                feedback(&w, &error, true);
+                return;
+            }
+            let old_startup = startup::is_startup_enabled();
+            if let Err(error) = startup::set_startup_enabled(startup_en) {
+                feedback(
+                    &w,
+                    &format!("Could not update Windows startup: {error}"),
+                    true,
+                );
+                return;
+            }
+            if let Err(error) = mgr.commit(updated) {
+                let rollback = startup::set_startup_enabled(old_startup);
+                let message = if rollback.is_err() {
+                    format!("Save failed: {error}. Windows startup also needs to be checked.")
+                } else {
+                    format!("Could not save schedule: {error}")
+                };
+                feedback(&w, &message, true);
+                return;
+            }
+            drop(mgr);
+            feedback(&w, "Schedule saved.", false);
 
             // Flash visual confirmation
             w.set_save_btn_text(SharedString::from("✓ Schedule Saved!"));
             w.set_save_btn_bg(slint::Color::from_rgb_u8(16, 185, 129));
 
             let win_reset = win_weak.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(1500));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = win_reset.upgrade() {
-                        w.set_save_btn_text(SharedString::from("Save Schedule"));
-                        w.set_save_btn_bg(slint::Color::from_rgb_u8(6, 182, 212));
-                    }
-                });
+            slint::Timer::single_shot(Duration::from_millis(1500), move || {
+                if let Some(w) = win_reset.upgrade() {
+                    w.set_save_btn_text(SharedString::from("Save Schedule"));
+                    w.set_save_btn_bg(slint::Color::from_rgb_u8(6, 182, 212));
+                }
             });
         }
     });
 
-    // Background System Tray Events Thread
+    // Process tray and second-launch requests on Slint's UI thread, including while hidden.
     let win_weak = window.as_weak();
-    thread::spawn(move || {
-        let menu_channel = MenuEvent::receiver();
-        let tray_channel = TrayIconEvent::receiver();
-
-        loop {
-            if let Ok(event) = tray_channel.try_recv() {
-                if let tray_icon::TrayIconEvent::Click { .. } = event {
-                    let win_weak_clone = win_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = win_weak_clone.upgrade() {
-                            let _ = w.window().show();
-                            w.window().set_minimized(false);
-                            if let Some(hwnd) = get_current_window_hwnd() {
-                                unsafe {
-                                    ShowWindow(hwnd, SW_SHOW);
-                                    ShowWindow(hwnd, SW_RESTORE);
-                                    SetForegroundWindow(hwnd);
-                                }
-                            }
-                        }
-                    });
+    let cfg_mgr_tray = config_mgr.clone();
+    let shutdown_tray = shutdown.clone();
+    let tray_timer = slint::Timer::default();
+    let mut last_native_window = 0usize;
+    tray_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(50),
+        move || {
+            let Some(w) = win_weak.upgrade() else { return };
+            if instance.show_requested() {
+                restore_widget(&w);
+            }
+            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    restore_widget(&w);
                 }
             }
-
-            if let Ok(event) = menu_channel.try_recv() {
-                log_step(&format!("Menu event received: {:?}", event.id));
+            while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == show_id {
-                    let win_weak_clone = win_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = win_weak_clone.upgrade() {
-                            let _ = w.window().show();
-                            w.window().set_minimized(false);
-                            if let Some(hwnd) = get_current_window_hwnd() {
-                                unsafe {
-                                    ShowWindow(hwnd, SW_SHOW);
-                                    ShowWindow(hwnd, SW_RESTORE);
-                                    SetForegroundWindow(hwnd);
-                                }
-                            }
-                        }
-                    });
+                    restore_widget(&w);
                 } else if event.id == exit_id {
-                    log_step("Exit menu clicked -> exiting");
+                    save_window_position(&w, &cfg_mgr_tray);
+                    shutdown_tray.store(true, Ordering::Relaxed);
                     let _ = slint::quit_event_loop();
-                    std::process::exit(0);
+                    return;
                 }
             }
+            if w.window().is_visible() {
+                if let Some(hwnd) = native_window(&w) {
+                    if hwnd as usize != last_native_window {
+                        configure_native_window(&w, true);
+                        last_native_window = hwnd as usize;
+                    }
+                }
+            } else {
+                last_native_window = 0;
+            }
+        },
+    );
 
-            thread::sleep(Duration::from_millis(50));
+    // CLI status polling is independent of schedule evaluation and never holds the controller lock.
+    let win_weak = window.as_weak();
+    let ctrl_status = controller.clone();
+    let cfg_mgr_status = config_mgr.clone();
+    let shutdown_status = shutdown.clone();
+    let _status_worker = thread::spawn(move || {
+        let mut last_error = None;
+        while !shutdown_status.load(Ordering::Relaxed) {
+            let ctrl = ctrl_status.lock().unwrap().clone();
+            let (installation, label) = ctrl.check_installation();
+            let tracking = ctrl.get_tracking_status();
+            if let Ok((_, _, Some(project_id))) = &tracking {
+                let mut mgr = cfg_mgr_status.lock().unwrap();
+                if mgr.config.project_id.is_empty() {
+                    let mut updated = mgr.config.clone();
+                    updated.project_id = project_id.clone();
+                    if let Err(error) = mgr.commit(updated) {
+                        log_step(&format!("Could not save detected project: {error}"));
+                    }
+                }
+            }
+            let current_error = tracking.as_ref().err().cloned();
+            if current_error != last_error {
+                if let Some(error) = &current_error {
+                    log_step(error);
+                }
+                last_error = current_error;
+            }
+            let weak = win_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak.upgrade() {
+                    installation_status(&w, installation, &label);
+                    match tracking {
+                        Ok((true, _, _)) => {
+                            w.set_is_tracking(true);
+                            w.set_status_text("TRACKING".into());
+                            w.set_status_bg(slint::Color::from_rgb_u8(5, 150, 105));
+                        }
+                        Ok((false, _, _)) => {
+                            w.set_is_tracking(false);
+                            w.set_status_text("IDLE".into());
+                            w.set_status_bg(slint::Color::from_rgb_u8(37, 45, 61));
+                        }
+                        Err(_) => {
+                            w.set_is_tracking(false);
+                            w.set_status_text("UNKNOWN".into());
+                            w.set_status_bg(slint::Color::from_rgb_u8(37, 45, 61));
+                        }
+                    }
+                }
+            });
+            if !wait_for(Duration::from_secs(2), &shutdown_status) {
+                break;
+            }
         }
     });
 
-    // Background Scheduler Loop (100% In-Memory API, zero cmd console windows)
     let win_weak = window.as_weak();
     let ctrl_sched = controller.clone();
     let cfg_mgr_sched = config_mgr.clone();
-
-    thread::spawn(move || {
-        // Startup boot trigger: start Hubstaff tracking
-        thread::sleep(Duration::from_secs(2));
-        {
-            let ctrl = ctrl_sched.lock().unwrap();
-            let cfg = cfg_mgr_sched.lock().unwrap().config.clone();
-            if cfg.auto_schedule_enabled {
-                ctrl.start_tracking(&cfg.project_id);
-            }
+    let shutdown_sched = shutdown.clone();
+    let _schedule_worker = thread::spawn(move || {
+        let delay = cfg_mgr_sched.lock().unwrap().config.startup_delay_seconds;
+        if !wait_for(Duration::from_secs(delay), &shutdown_sched) {
+            return;
         }
-
-        let mut last_fired_action = String::new();
-        let mut loop_counter = 0u32;
-
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            loop_counter = loop_counter.wrapping_add(1);
-            let now = Local::now();
-            let cur_h = now.hour();
-            let cur_m = now.minute();
-            let cur_s = now.second();
-
+        let mut scheduler = Scheduler::default();
+        while !shutdown_sched.load(Ordering::Relaxed) {
             let cfg = cfg_mgr_sched.lock().unwrap().config.clone();
-
-            if cfg.auto_schedule_enabled {
-                // Lunch Pause
-                if let Some((h, m)) = parse_time_12h_to_hm(&cfg.lunch_pause, "") {
-                    if cur_h == h && cur_m == m && cur_s == 0 {
-                        let key = format!("lp_{}_{}", cur_h, cur_m);
-                        if last_fired_action != key {
-                            last_fired_action = key;
-                            let ctrl = ctrl_sched.lock().unwrap();
-                            ctrl.pause_tracking();
-                        }
+            let result = scheduler
+                .next_action(&cfg, Local::now().naive_local())
+                .and_then(|action| {
+                    let Some(action) = action else { return Ok(()) };
+                    let ctrl = ctrl_sched.lock().unwrap().clone();
+                    log_step(&format!("Scheduled action: {action:?}"));
+                    match action {
+                        ScheduleAction::Start => ctrl.start_tracking(&cfg.project_id),
+                        ScheduleAction::Pause => ctrl.pause_tracking(),
+                        ScheduleAction::Resume => ctrl.resume_tracking(&cfg.project_id),
+                        ScheduleAction::Stop => ctrl.stop_tracking(cfg.close_on_timeout),
                     }
-                }
-
-                // Lunch Resume
-                if let Some((h, m)) = parse_time_12h_to_hm(&cfg.lunch_resume, "") {
-                    if cur_h == h && cur_m == m && cur_s == 0 {
-                        let key = format!("lr_{}_{}", cur_h, cur_m);
-                        if last_fired_action != key {
-                            last_fired_action = key;
-                            let ctrl = ctrl_sched.lock().unwrap();
-                            ctrl.resume_tracking(&cfg.project_id);
-                        }
-                    }
-                }
-
-                // Time Out (if enabled)
-                if cfg.timeout_enabled {
-                    if let Some((h, m)) = parse_time_12h_to_hm(&cfg.time_out, "") {
-                        if cur_h == h && cur_m == m && cur_s == 0 {
-                            let key = format!("to_{}_{}", cur_h, cur_m);
-                            if last_fired_action != key {
-                                last_fired_action = key;
-                                let ctrl = ctrl_sched.lock().unwrap();
-                                ctrl.stop_tracking(cfg.close_on_timeout);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Real-time tracking and process check every 2 seconds
-            if loop_counter % 2 == 0 {
-                let (is_tracking, is_running) = {
-                    let ctrl = ctrl_sched.lock().unwrap();
-                    let (tracking, _, _) = ctrl.get_tracking_status();
-                    let running = ctrl.is_app_running();
-                    (tracking, running)
-                };
-
-                let win_weak_clone = win_weak.clone();
+                    .map_err(|error| format!("Hubstaff {action:?} failed: {error}"))
+                });
+            if let Err(error) = result {
+                let weak = win_weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = win_weak_clone.upgrade() {
-                        if is_tracking {
-                            w.set_is_tracking(true);
-                            w.set_status_text(SharedString::from("TRACKING"));
-                            w.set_status_bg(slint::Color::from_rgb_u8(5, 150, 105));
-                        } else {
-                            w.set_is_tracking(false);
-                            w.set_status_text(SharedString::from("IDLE"));
-                            w.set_status_bg(slint::Color::from_rgb_u8(37, 45, 61));
-                        }
-                        if is_running {
-                            w.set_detect_status(SharedString::from("• Installed & Running"));
-                            w.set_detect_color(slint::Color::from_rgb_u8(16, 185, 129));
-                            w.set_detect_btn_text(SharedString::from("Rescan"));
-                        }
+                    if let Some(w) = weak.upgrade() {
+                        feedback(&w, &error, true);
                     }
                 });
+            }
+            if !wait_for(Duration::from_secs(1), &shutdown_sched) {
+                break;
             }
         }
     });
 
     // Restore saved window position if any
     if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
-        window.window().set_position(slint::PhysicalPosition::new(x, y));
+        window
+            .window()
+            .set_position(slint::PhysicalPosition::new(x, y));
     }
 
-    window.show()?;
-    log_step("Calling slint::run_event_loop_until_quit()");
-    let run_res = slint::run_event_loop_until_quit();
-    log_step(&format!("run_event_loop_until_quit returned: {:?}", run_res));
+    if !background {
+        window.show()?;
+    }
+    let result = slint::run_event_loop_until_quit();
+    shutdown.store(true, Ordering::Relaxed);
+    result?;
     Ok(())
 }
