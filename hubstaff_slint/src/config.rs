@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub auto_cursor_enabled: bool,
     pub auto_cursor_interval_seconds: u64,
     pub auto_cursor_only_when_tracking: bool,
+    pub auto_cursor_mix_key_tap: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
 }
@@ -61,6 +62,7 @@ impl Default for AppConfig {
             auto_cursor_enabled: false,
             auto_cursor_interval_seconds: crate::cursor::DEFAULT_CURSOR_INTERVAL_SECS,
             auto_cursor_only_when_tracking: true,
+            auto_cursor_mix_key_tap: true,
             window_x: None,
             window_y: None,
         }
@@ -407,6 +409,7 @@ mod tests {
             auto_cursor_enabled: true,
             auto_cursor_interval_seconds: 45,
             auto_cursor_only_when_tracking: false,
+            auto_cursor_mix_key_tap: false,
             window_x: Some(-200),
             window_y: Some(400),
         };

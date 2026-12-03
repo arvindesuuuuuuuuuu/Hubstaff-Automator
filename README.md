@@ -11,7 +11,7 @@ A high-performance, native Windows desktop widget engineered in **Rust + Slint**
 - **Hardware-Accelerated Fluidity**: GPU-rasterized rendering (DirectX / Vulkan via FemtoVG / WGPU) with zero mouse lag and silky 144Hz/60Hz dragging.
 - **Standalone Native Binary**: Single standalone `HubstaffAutomator.exe`. Zero Python runtime or interpreter required.
 - **Auto-Detection of Hubstaff**: Live detection status badge (`Installed & Running` / `Detected & Ready` / `Not Detected`) with dedicated **Rescan** and **Browse** buttons.
-- **Auto Cursor Move**: Toggle switch that reveals an interval slider (`5s` to `60s`, default `30s`) with `-5s`/`+5s` step controls, a live countdown, and an **Only move while Hubstaff is tracking** gate (enabled by default so it pauses during lunch/after time-out). Performs subtle randomized `2–5px` relative cursor nudges without drifting the pointer or interrupting active mouse clicks/drags.
+- **Auto Cursor Move**: Toggle switch that reveals an interval slider (`5s` to `60s`, default `30s`) with `-5s`/`+5s` step controls, a live countdown, **Only move while Hubstaff is tracking**, and **Mix occasional harmless key tap (F15)**. Uses system idle-gating (`GetLastInputInfo`), randomized interval jitter (`0.6x–1.5x`) with occasional natural reading pauses, and smooth multi-step curved cursor glides without drifting the pointer or interrupting active mouse clicks/drags.
 - **Invisible to Screenshots**: Enabled by default via Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so Hubstaff and screen-capture tools cannot see the widget window (toggleable via **Hide widget from screenshots**).
 - **Auto Start / Time In on Boot**: Starts in the background at Windows sign-in and applies your schedule after the configured startup delay. Automation respects active workdays, lunch breaks, and the time-out cutoff.
 - **12-Hour Automation Times**: Configure shift milestones in standard 12-hour format with AM/PM:
@@ -88,6 +88,7 @@ Missing settings receive defaults. Invalid configuration files are preserved and
   "auto_cursor_enabled": false,
   "auto_cursor_interval_seconds": 30,
   "auto_cursor_only_when_tracking": true,
+  "auto_cursor_mix_key_tap": true,
   "window_x": null,
   "window_y": null
 }

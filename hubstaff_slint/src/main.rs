@@ -5,7 +5,8 @@ mod tray;
 use chrono::Local;
 use hubstaff_automator::config::ConfigManager;
 use hubstaff_automator::cursor::{
-    self, CursorLoopState, clamp_interval, format_interval, nudge_cursor,
+    self, CursorLoopState, clamp_interval, format_interval, next_seed, nudge_cursor_human,
+    system_idle_seconds,
 };
 use hubstaff_automator::hubstaff::{HubstaffController, InstallationStatus};
 use hubstaff_automator::scheduler::{ScheduleAction, Scheduler, parse_time_12h, validate_config};
@@ -37,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WINDOW_WIDTH: f32 = 376.0;
 const WINDOW_HEIGHT_COMPACT: f32 = 550.0;
-const WINDOW_HEIGHT_EXPANDED: f32 = 674.0;
+const WINDOW_HEIGHT_EXPANDED: f32 = 706.0;
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value)
@@ -199,7 +200,7 @@ slint::slint! {
         title: "Hubstaff Automator";
         no-frame: true;
         width: 376px;
-        height: root.auto_cursor_enabled ? 674px : 550px;
+        height: root.auto_cursor_enabled ? 706px : 550px;
         background: #0F111A;
 
         // 0 = CHECKING / UNKNOWN, 1 = IDLE, 2 = TRACKING
@@ -227,6 +228,7 @@ slint::slint! {
         in-out property <bool> auto_cursor_enabled: false;
         in-out property <int> auto_cursor_interval: 30;
         in-out property <bool> auto_cursor_only_when_tracking: true;
+        in-out property <bool> auto_cursor_mix_key_tap: true;
         in-out property <string> cursor_interval_label: "30s";
         in-out property <string> cursor_countdown_text: "";
         in-out property <bool> cursor_paused_waiting: false;
@@ -249,6 +251,7 @@ slint::slint! {
         callback toggle_timeout_ampm();
         callback toggle_auto_cursor();
         callback toggle_cursor_only_when_tracking();
+        callback toggle_cursor_mix_key_tap();
         callback toggle_hide_from_screenshots();
         callback cursor_interval_changed(int);
         callback cursor_interval_committed(int);
@@ -1271,6 +1274,50 @@ slint::slint! {
                                         clicked => { root.toggle_cursor_only_when_tracking(); }
                                     }
                                 }
+
+                                // Key-tap mix checkbox
+                                Rectangle {
+                                    height: 24px;
+                                    border-radius: 4px;
+                                    background: cursor_key_touch.has-hover ? #1E2335 : transparent;
+                                    HorizontalLayout {
+                                        padding-left: 2px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 16px;
+                                                height: 16px;
+                                                border-radius: 4px;
+                                                background: root.auto_cursor_mix_key_tap ? #06B6D4 : #111420;
+                                                border-width: 1px;
+                                                border-color: root.auto_cursor_mix_key_tap ? #06B6D4 : #353D56;
+                                                Text {
+                                                    text: root.auto_cursor_mix_key_tap ? "✓" : "";
+                                                    font-size: 10px;
+                                                    font-weight: 800;
+                                                    color: #FFFFFF;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: "Mix occasional harmless key tap (F15)";
+                                                font-size: 11px;
+                                                color: #E2E8F0;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    cursor_key_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle_cursor_mix_key_tap(); }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1491,10 +1538,12 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     let initial_cursor_enabled = cfg.auto_cursor_enabled;
     let initial_cursor_interval = clamp_interval(cfg.auto_cursor_interval_seconds);
     let initial_only_when_tracking = cfg.auto_cursor_only_when_tracking;
+    let initial_mix_key_tap = cfg.auto_cursor_mix_key_tap;
     let is_tracking = Arc::new(AtomicBool::new(false));
     let cursor_enabled = Arc::new(AtomicBool::new(initial_cursor_enabled));
     let cursor_interval_secs = Arc::new(AtomicU64::new(initial_cursor_interval));
     let cursor_only_when_tracking = Arc::new(AtomicBool::new(initial_only_when_tracking));
+    let cursor_mix_key_tap = Arc::new(AtomicBool::new(initial_mix_key_tap));
 
     let controller = Arc::new(Mutex::new(HubstaffController::new(
         cfg.hubstaff_app_path.clone(),
@@ -1533,6 +1582,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     window.set_auto_cursor_enabled(initial_cursor_enabled);
     window.set_auto_cursor_interval(initial_cursor_interval as i32);
     window.set_auto_cursor_only_when_tracking(initial_only_when_tracking);
+    window.set_auto_cursor_mix_key_tap(initial_mix_key_tap);
     window.set_cursor_interval_label(SharedString::from(format_interval(initial_cursor_interval)));
     if !initial_cursor_enabled {
         window.set_cursor_paused_waiting(false);
@@ -1844,6 +1894,31 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Mix Harmless Key Tap Toggle
+    let win_weak = window.as_weak();
+    let cfg_mgr_cursor_key = config_mgr.clone();
+    let cursor_key_atomic = cursor_mix_key_tap.clone();
+    let fb_timer_cursor_key = feedback_timer.clone();
+    window.on_toggle_cursor_mix_key_tap(move || {
+        if let Some(w) = win_weak.upgrade() {
+            let next = !w.get_auto_cursor_mix_key_tap();
+            w.set_auto_cursor_mix_key_tap(next);
+            cursor_key_atomic.store(next, Ordering::Relaxed);
+
+            let mut mgr = cfg_mgr_cursor_key.lock().unwrap();
+            let mut updated = mgr.config.clone();
+            updated.auto_cursor_mix_key_tap = next;
+            if let Err(error) = mgr.commit(updated) {
+                feedback(
+                    &w,
+                    &fb_timer_cursor_key,
+                    &format!("Could not save key-tap preference: {error}"),
+                    true,
+                );
+            }
+        }
+    });
+
     // Hide from screenshots toggle (live affinity update + persist)
     let win_weak = window.as_weak();
     let cfg_mgr_capture = config_mgr.clone();
@@ -1932,6 +2007,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let cur_en = w.get_auto_cursor_enabled();
             let cur_secs = clamp_interval(w.get_auto_cursor_interval().max(0) as u64);
             let cur_only_tracking = w.get_auto_cursor_only_when_tracking();
+            let cur_mix_key = w.get_auto_cursor_mix_key_tap();
 
             let mut mgr = cfg_mgr_save.lock().unwrap();
             let mut updated = mgr.config.clone();
@@ -1956,6 +2032,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             updated.auto_cursor_enabled = cur_en;
             updated.auto_cursor_interval_seconds = cur_secs;
             updated.auto_cursor_only_when_tracking = cur_only_tracking;
+            updated.auto_cursor_mix_key_tap = cur_mix_key;
 
             if let Err(error) = validate_config(&updated) {
                 feedback(&w, &fb_timer_save, &error, true);
@@ -2177,6 +2254,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     let cursor_enabled_worker = cursor_enabled.clone();
     let cursor_interval_worker = cursor_interval_secs.clone();
     let cursor_only_when_tracking_worker = cursor_only_when_tracking.clone();
+    let cursor_mix_key_worker = cursor_mix_key_tap.clone();
     let is_tracking_cursor = is_tracking.clone();
     let shutdown_cursor = shutdown.clone();
     let _cursor_worker = thread::spawn(move || {
@@ -2187,11 +2265,18 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let enabled = cursor_enabled_worker.load(Ordering::Relaxed);
             let interval = clamp_interval(cursor_interval_worker.load(Ordering::Relaxed));
             let only_tracking = cursor_only_when_tracking_worker.load(Ordering::Relaxed);
+            let mix_key = cursor_mix_key_worker.load(Ordering::Relaxed);
             let tracking_now = is_tracking_cursor.load(Ordering::Relaxed);
             let active = enabled && (!only_tracking || tracking_now);
             let paused_waiting = enabled && !active;
 
-            let tick = loop_state.tick(active, interval, Instant::now());
+            let tick = loop_state.tick_with_idle(
+                active,
+                interval,
+                system_idle_seconds(),
+                Instant::now(),
+                next_seed(),
+            );
 
             let next_countdown = if paused_waiting {
                 "Paused (not tracking)".to_string()
@@ -2214,7 +2299,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if tick.should_move {
-                match nudge_cursor() {
+                match nudge_cursor_human(mix_key) {
                     Ok(_) => {
                         last_error = None;
                     }
