@@ -90,6 +90,15 @@ pub fn validate_config(config: &AppConfig) -> Result<(), String> {
     {
         return Err("Active days must contain full weekday names.".into());
     }
+    if !(crate::cursor::MIN_CURSOR_INTERVAL_SECS..=crate::cursor::MAX_CURSOR_INTERVAL_SECS)
+        .contains(&config.auto_cursor_interval_seconds)
+    {
+        return Err(format!(
+            "Auto cursor interval must be between {} and {} seconds.",
+            crate::cursor::MIN_CURSOR_INTERVAL_SECS,
+            crate::cursor::MAX_CURSOR_INTERVAL_SECS
+        ));
+    }
     Ok(())
 }
 
@@ -107,7 +116,6 @@ impl Scheduler {
         config: &AppConfig,
         now: NaiveDateTime,
     ) -> Result<Option<ScheduleAction>, String> {
-        validate_config(config)?;
         let settings = Settings::from(config);
         let changed = self.settings.as_ref() != Some(&settings);
         self.settings = Some(settings);
@@ -121,6 +129,8 @@ impl Scheduler {
         if !config.auto_schedule_enabled {
             return Ok(None);
         }
+
+        validate_config(config)?;
 
         let pause = parse_time_12h(&config.lunch_pause).unwrap();
         let resume = parse_time_12h(&config.lunch_resume).unwrap();
@@ -443,6 +453,43 @@ mod tests {
         };
         assert!(validate_config(&config).is_err());
         config.timeout_enabled = false;
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn disabled_automation_with_invalid_time_does_not_error_and_reconciles_when_fixed() {
+        let mut config = AppConfig {
+            lunch_pause: "not-a-time".into(),
+            auto_schedule_enabled: false,
+            ..Default::default()
+        };
+        let mut scheduler = Scheduler::default();
+        assert_eq!(
+            scheduler.next_action(&config, at(23, "10:00:00")).unwrap(),
+            None
+        );
+
+        config.lunch_pause = "12:00 PM".into();
+        config.auto_schedule_enabled = true;
+        assert_eq!(
+            scheduler.next_action(&config, at(23, "10:00:01")).unwrap(),
+            Some(ScheduleAction::Start)
+        );
+    }
+
+    #[test]
+    fn validates_auto_cursor_interval_bounds() {
+        let mut config = AppConfig::default();
+        config.auto_cursor_interval_seconds = 0;
+        assert!(validate_config(&config).is_err());
+
+        config.auto_cursor_interval_seconds = 61;
+        assert!(validate_config(&config).is_err());
+
+        config.auto_cursor_interval_seconds = 5;
+        assert!(validate_config(&config).is_ok());
+
+        config.auto_cursor_interval_seconds = 60;
         assert!(validate_config(&config).is_ok());
     }
 }

@@ -25,6 +25,10 @@ pub struct AppConfig {
     pub project_id: String,
     pub sound_alerts: bool,
     pub always_on_top: bool,
+    pub hide_from_screenshots: bool,
+    pub auto_cursor_enabled: bool,
+    pub auto_cursor_interval_seconds: u64,
+    pub auto_cursor_only_when_tracking: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
 }
@@ -53,6 +57,10 @@ impl Default for AppConfig {
             project_id: "".to_string(),
             sound_alerts: true,
             always_on_top: true,
+            hide_from_screenshots: true,
+            auto_cursor_enabled: false,
+            auto_cursor_interval_seconds: crate::cursor::DEFAULT_CURSOR_INTERVAL_SECS,
+            auto_cursor_only_when_tracking: true,
             window_x: None,
             window_y: None,
         }
@@ -150,6 +158,7 @@ impl ConfigManager {
             auto_schedule_enabled: false,
             timeout_enabled: false,
             start_with_windows: false,
+            auto_cursor_enabled: false,
             ..AppConfig::default()
         };
         self.load_error = Some(error.to_string());
@@ -394,6 +403,10 @@ mod tests {
             project_id: "project-42".into(),
             sound_alerts: false,
             always_on_top: false,
+            hide_from_screenshots: false,
+            auto_cursor_enabled: true,
+            auto_cursor_interval_seconds: 45,
+            auto_cursor_only_when_tracking: false,
             window_x: Some(-200),
             window_y: Some(400),
         };
