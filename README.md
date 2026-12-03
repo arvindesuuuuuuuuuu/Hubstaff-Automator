@@ -3,6 +3,10 @@
 [![Release](https://img.shields.io/github/v/release/arvindesuuuuuuuuuu/Hubstaff-Automator?logo=github&style=flat-square)](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/arvindesuuuuuuuuuu/Hubstaff-Automator/total?style=flat-square)](https://github.com/arvindesuuuuuuuuuu/Hubstaff-Automator/releases)
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="Hubstaff Automator Widget" width="380" />
+</p>
+
 A high-performance, native Windows desktop widget engineered in **Rust + Slint**:
 - **Hardware-Accelerated Fluidity**: GPU-rasterized rendering (DirectX / Vulkan via FemtoVG / WGPU) with zero mouse lag and silky 144Hz/60Hz dragging.
 - **Standalone Native Binary**: Single standalone `HubstaffAutomator.exe`. Zero Python runtime or interpreter required.
@@ -111,6 +115,8 @@ Tagged pushes create releases automatically. Manual GitHub Actions releases requ
 Hubstaff-Automator/
 ├── .github/workflows/
 │   └── release.yml             # Automated CI/CD release workflow
+├── assets/
+│   └── screenshot.png          # Widget preview screenshot
 ├── HubstaffAutomator.exe       # Standalone compiled release binary
 ├── installer/
 │   └── HubstaffAutomator_Setup.exe # Windows setup installer
